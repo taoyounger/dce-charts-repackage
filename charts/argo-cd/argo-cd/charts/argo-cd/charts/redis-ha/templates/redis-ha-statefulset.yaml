@@ -5,7 +5,7 @@
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ template "redis-ha.fullname" . }}-server
+  name: {{ template "redis-ha.statefulSetName" . }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
     {{ template "redis-ha.fullname" . }}: replica
@@ -23,6 +23,16 @@ spec:
   serviceName: {{ template "redis-ha.fullname" . }}
   replicas: {{ .Values.replicas }}
   podManagementPolicy: {{ .Values.podManagementPolicy }}
+  {{- if and .Values.persistentVolumeClaimRetentionPolicy.enabled .Values.persistentVolume.enabled (semverCompare ">=1.27-0" .Capabilities.KubeVersion.Version) }}
+  {{- $whenDeleted := .Values.persistentVolumeClaimRetentionPolicy.whenDeleted | default "Retain" }}
+  {{- $whenScaled := .Values.persistentVolumeClaimRetentionPolicy.whenScaled | default "Retain" }}
+  {{- if not (and (has $whenDeleted (list "Retain" "Delete")) (has $whenScaled (list "Retain" "Delete"))) }}
+  {{- fail "persistentVolumeClaimRetentionPolicy.whenDeleted and .whenScaled must be Retain or Delete" }}
+  {{- end }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ $whenDeleted | quote }}
+    whenScaled: {{ $whenScaled | quote }}
+  {{- end }}
   updateStrategy:
     type: {{ .Values.redis.updateStrategy.type }}
   {{- if .Values.redis.minReadySeconds }}
@@ -31,9 +41,9 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/init-config: {{ print (include "config-redis.conf" .) (include "config-sentinel.conf" .) (include "config-init.sh" .) (include "fix-split-brain.sh" .) (include "redis_liveness.sh" .) (include "redis_readiness.sh" .) (include "sentinel_liveness.sh" .) (include "trigger-failover-if-master.sh" .)| sha256sum }}
-      {{- if .Values.podAnnotations }}
-{{ toYaml .Values.podAnnotations | indent 8 }}
+        checksum/init-config: {{ print (include "config-redis.conf" .) (include "config-sentinel.conf" .) (include "config-init.sh" .) (include "fix-split-brain.sh" .) (include "redis_liveness.sh" .) (include "redis_readiness.sh" .) (include "sentinel_liveness.sh" .) (include "trigger-failover-if-master.sh" .) (include "redis-start.sh" .) (include "sentinel_prestop.sh" .) | sha256sum }}
+      {{- if .Values.redis.podAnnotations }}
+{{ toYaml .Values.redis.podAnnotations | indent 8 }}
       {{- end }}
       {{- if and (.Values.exporter.enabled) (not .Values.exporter.serviceMonitor.enabled) }}
         prometheus.io/port: "{{ .Values.exporter.port }}"
@@ -100,11 +110,18 @@ spec:
       - maxSkew: {{ .Values.topologySpreadConstraints.maxSkew | default 1 }}
         topologyKey: {{ .Values.topologySpreadConstraints.topologyKey | default "topology.kubernetes.io/zone" }}
         whenUnsatisfiable: {{ .Values.topologySpreadConstraints.whenUnsatisfiable | default "ScheduleAnyway" }}
+        {{- with .Values.topologySpreadConstraints.nodeTaintsPolicy }}
+        nodeTaintsPolicy: {{ . | quote }}
+        {{- end }}
         labelSelector:
           matchLabels:
             app: {{ template "redis-ha.name" . }}
             release: {{ .Release.Name }}
             {{ template "redis-ha.fullname" . }}: replica
+        {{- with .Values.topologySpreadConstraints.matchLabelKeys }}
+        matchLabelKeys:
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets: {{ toYaml .Values.imagePullSecrets | nindent 8 }}
@@ -129,20 +146,22 @@ spec:
 {{- if and .Values.hostPath.path .Values.hostPath.chown }}
       - name: hostpath-chown
         image: {{ include "global.images.image" (dict "imageRoot" .Values.image "global" .Values.global ) }}
-        securityContext: {{- include "compatibility.renderSecurityContext" (dict "secContext" .Values.containerSecurityContext "context" $) | nindent 10 }}
+        securityContext:
+          runAsUser: 0
+          runAsNonRoot: false
+        resources: {{ toYaml .Values.init.resources | nindent 10 }}
         command:
         - chown
-        - "{{ .Values.containerSecurityContext.runAsUser }}"
+        - "{{ .Values.containerSecurityContext.runAsUser }}:{{ .Values.securityContext.fsGroup }}"
         - /data
         volumeMounts:
-        - name: data
+        - name: {{ include "redis-ha.dataVolumeName" . }}
           mountPath: /data
 {{- end }}
       - name: config-init
         image: {{ include "global.images.image" (dict "imageRoot" .Values.image "global" .Values.global ) }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
-        resources:
-{{ toYaml .Values.init.resources | indent 10 }}
+        resources: {{ toYaml .Values.init.resources | nindent 10 }}
         command:
         - sh
         args:
@@ -154,12 +173,14 @@ spec:
         - name: SENTINEL_ID_{{ $i }}
           value: {{ printf "%s\n%s\nindex: %d" (include "redis-ha.name" $) ($.Release.Name) $i | sha256sum | trunc 40 }}
 {{- end }}
+        - name: MASTERLESS_WAIT_ROUNDS
+          value: {{ .Values.splitBrainDetection.masterlessWaitRounds | quote }}
 {{- if .Values.auth }}
         - name: AUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.existingSecret }}
-              name: {{ .Values.existingSecret }}
+            {{- if tpl (.Values.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}
             {{- end }}
@@ -169,8 +190,8 @@ spec:
         - name: SENTINELAUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.sentinel.existingSecret }}
-              name: {{ .Values.sentinel.existingSecret }}
+            {{- if tpl (.Values.sentinel.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.sentinel.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}-sentinel
             {{- end }}
@@ -180,7 +201,7 @@ spec:
         - name: config
           mountPath: /readonly-config
           readOnly: true
-        - name: data
+        - name: {{ include "redis-ha.dataVolumeName" . }}
           mountPath: /data
         {{- if .Values.redis.tlsPort }}
         - mountPath: /tls-certs
@@ -190,8 +211,7 @@ spec:
       - name: restore-s3
         image: s3cmd/s3cmd:latest
         imagePullPolicy: {{ .Values.image.pullPolicy }}
-        resources:
-{{ toYaml .Values.init.resources | indent 10 }}
+        resources: {{ toYaml .Values.init.resources | nindent 10 }}
         command:
         - sh
         args:
@@ -205,20 +225,19 @@ spec:
         envFrom:
         - secretRef:
           {{- if .Values.restore.existingSecret }}
-            name: {{ .Values.existingSecret }}
+            name: {{ tpl (.Values.existingSecret | default "" ) . }}
           {{- else }}
             name: {{ include "redis-ha.fullname" . }}-secret
           {{- end }}
         volumeMounts:
-        - name: data
+        - name: {{ include "redis-ha.dataVolumeName" . }}
           mountPath: /data
 {{- end }}
 {{ if regexFind $regexRestoreSSH (toString .Values.restore.ssh.source) }}
       - name: restore-ssh
         image: lgatica/openssh-client:latest
         imagePullPolicy: {{ .Values.image.pullPolicy }}
-        resources:
-{{ toYaml .Values.init.resources | indent 10 }}
+        resources: {{ toYaml .Values.init.resources | nindent 10 }}
         command:
         - sh
         args:
@@ -239,25 +258,24 @@ spec:
         envFrom:
         - secretRef:
           {{- if .Values.restore.existingSecret }}
-            name: {{ .Values.existingSecret }}
+            name: {{ tpl (.Values.existingSecret | default "" ) . }}
           {{- else }}
             name: {{ include "redis-ha.fullname" . }}-secret
           {{- end }}
         volumeMounts:
-        - name: data
+        - name: {{ include "redis-ha.dataVolumeName" . }}
           mountPath: /data
 {{- end }}
 {{ if regexFind $regexRestoreRedis (toString .Values.restore.redis.source) }}
       - name: restore-redis
         image: {{ include "global.images.image" (dict "imageRoot" .Values.image "global" .Values.global ) }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
-        resources:
-{{ toYaml .Values.init.resources | indent 10 }}
+        resources: {{ toYaml .Values.init.resources | nindent 10 }}
         command:
         - sh
         args:
         - "-c"
-        - "echo $HOSTNAME | grep -q 'ha-server-0' \
+        - "echo $HOSTNAME | grep -q '{{ include "redis-ha.statefulSetName" . }}-0' \
           && nc -w 5 -vz {{ regexReplaceAll  "^redis:\\/\\/(.*)" .Values.restore.redis.source "${1}" }} \
           && test ! -s /data/dump.rdb \
           && timeout {{ .Values.restore.timeout }} \
@@ -269,10 +287,10 @@ spec:
         {{- if .Values.restore.existingSecret }}
         envFrom:
         - secretRef:
-            name: {{ .Values.existingSecret }}
+            name: {{ tpl (.Values.existingSecret | default "" ) . }}
         {{- end }}
         volumeMounts:
-        - name: data
+        - name: {{ include "redis-ha.dataVolumeName" . }}
           mountPath: /data
 {{- end }}
 {{- if .Values.extraInitContainers }}
@@ -286,7 +304,8 @@ spec:
         {{- if .Values.redis.customCommand }}
 {{ toYaml .Values.redis.customCommand | indent 10 }}
         {{- else }}
-          - redis-server
+          - sh
+          - /readonly-config/redis-start.sh
         {{- end }}
         args:
         {{- if .Values.redis.customArgs }}
@@ -295,23 +314,39 @@ spec:
           - /data/conf/redis.conf
         {{- end }}
         securityContext: {{- include "compatibility.renderSecurityContext" (dict "secContext" .Values.containerSecurityContext "context" $) | nindent 10 }}
-        {{- if .Values.auth }}
+        {{- if or .Values.auth .Values.sentinel.auth }}
         env:
+        {{- if .Values.auth }}
         - name: AUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.existingSecret }}
-              name: {{ .Values.existingSecret }}
+            {{- if tpl (.Values.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}
             {{- end }}
               key: {{ .Values.authKey }}
         {{- end }}
+        {{- if .Values.sentinel.auth }}
+        # The preStop hook asks sentinel to fail over, so it needs sentinel's password.
+        - name: SENTINELAUTH
+          valueFrom:
+            secretKeyRef:
+            {{- if tpl (.Values.sentinel.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.sentinel.existingSecret | default "" ) . }}
+            {{- else }}
+              name: {{ template "redis-ha.fullname" . }}-sentinel
+            {{- end }}
+              key: {{ .Values.sentinel.authKey }}
+        {{- end }}
+        {{- end }}
         {{- if .Values.redis.envFrom }}
         envFrom:
 {{ toYaml .Values.redis.envFrom | indent 10 }}
         {{- end }}
-        {{- if .Values.redis.livenessProbe.enabled }}
+        {{- if .Values.redis.livenessProbe.override }}
+        livenessProbe:{{ .Values.redis.livenessProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.redis.livenessProbe.enabled }}
         livenessProbe:
           initialDelaySeconds: {{ .Values.redis.livenessProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.redis.livenessProbe.periodSeconds }}
@@ -324,7 +359,9 @@ spec:
               - -c
               - /health/redis_liveness.sh
         {{- end }}
-        {{- if .Values.redis.readinessProbe.enabled }}
+        {{- if .Values.redis.readinessProbe.override }}
+        readinessProbe:{{ .Values.redis.readinessProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.redis.readinessProbe.enabled }}
         readinessProbe:
           initialDelaySeconds: {{ .Values.redis.readinessProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.redis.readinessProbe.periodSeconds }}
@@ -337,7 +374,9 @@ spec:
               - -c
               - /health/redis_readiness.sh
         {{- end }}
-        {{- if .Values.redis.startupProbe.enabled }}
+        {{- if .Values.redis.startupProbe.override }}
+        startupProbe:{{ .Values.redis.startupProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.redis.startupProbe.enabled }}
         startupProbe:
           initialDelaySeconds: {{ .Values.redis.startupProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.redis.startupProbe.periodSeconds }}
@@ -366,7 +405,7 @@ spec:
           mountPath: /readonly-config
           readOnly: true
         - mountPath: /data
-          name: data
+          name: {{ include "redis-ha.dataVolumeName" . }}
         {{- if .Values.redis.tlsPort }}
         - mountPath: /tls-certs
           name: tls-certs
@@ -400,8 +439,8 @@ spec:
         - name: AUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.existingSecret }}
-              name: {{ .Values.existingSecret }}
+            {{- if tpl (.Values.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}
             {{- end }}
@@ -411,15 +450,17 @@ spec:
         - name: SENTINELAUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.sentinel.existingSecret }}
-              name: {{ .Values.sentinel.existingSecret }}
+            {{- if tpl (.Values.sentinel.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.sentinel.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}-sentinel
             {{- end }}
               key: {{ .Values.sentinel.authKey }}
   {{- end }}
 {{- end }}
-        {{- if .Values.sentinel.livenessProbe.enabled }}
+        {{- if .Values.sentinel.livenessProbe.override }}
+        livenessProbe:{{ .Values.sentinel.livenessProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.sentinel.livenessProbe.enabled }}
         livenessProbe:
           initialDelaySeconds: {{ .Values.sentinel.livenessProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.sentinel.livenessProbe.periodSeconds }}
@@ -432,7 +473,9 @@ spec:
               - -c
               - /health/sentinel_liveness.sh
         {{- end }}
-        {{- if .Values.sentinel.readinessProbe.enabled }}
+        {{- if .Values.sentinel.readinessProbe.override }}
+        readinessProbe:{{ .Values.sentinel.readinessProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.sentinel.readinessProbe.enabled }}
         readinessProbe:
           initialDelaySeconds: {{ .Values.sentinel.readinessProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.sentinel.readinessProbe.periodSeconds }}
@@ -445,7 +488,9 @@ spec:
               - -c
               - /health/sentinel_liveness.sh
         {{- end }}
-        {{- if .Values.sentinel.startupProbe.enabled }}
+        {{- if .Values.sentinel.startupProbe.override }}
+        startupProbe:{{ .Values.sentinel.startupProbe.override | toYaml | nindent 10 }}
+        {{- else if .Values.sentinel.startupProbe.enabled }}
         startupProbe:
           initialDelaySeconds: {{ .Values.sentinel.startupProbe.initialDelaySeconds }}
           periodSeconds: {{ .Values.sentinel.startupProbe.periodSeconds }}
@@ -471,7 +516,7 @@ spec:
         {{- end }}
         volumeMounts:
         - mountPath: /data
-          name: data
+          name: {{ include "redis-ha.dataVolumeName" . }}
         {{- if .Values.redis.tlsPort }}
         - mountPath: /tls-certs
           name: tls-certs
@@ -487,6 +532,12 @@ spec:
       - name: split-brain-fix
         image: {{ include "global.images.image" (dict "imageRoot" .Values.image "global" .Values.global ) }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
+        livenessProbe: {{ .Values.splitBrainDetection.livenessProbe | toYaml | nindent 10 }}
+        readinessProbe: {{ .Values.splitBrainDetection.readinessProbe | toYaml | nindent 10 }}
+        {{- with .Values.splitBrainDetection.startupProbe }}
+        startupProbe: {{ toYaml . | nindent 10 }}
+        {{- end }}
+        resources: {{ toYaml .Values.splitBrainDetection.resources | nindent 10 }}
         command:
           - sh
         args:
@@ -498,12 +549,20 @@ spec:
         - name: SENTINEL_ID_{{ $i }}
           value: {{ printf "%s\n%s\nindex: %d" (include "redis-ha.name" $) ($.Release.Name) $i | sha256sum | trunc 40 }}
 {{- end }}
+        - name: MAX_STALE_MASTER_FAILURES
+          value: {{ .Values.splitBrainDetection.maxStaleMasterFailures | quote }}
+        - name: MASTERLESS_CONFIRMATIONS
+          value: {{ .Values.splitBrainDetection.masterlessConfirmations | quote }}
+        - name: MASTERLESS_CONFIRM_INTERVAL
+          value: {{ .Values.splitBrainDetection.masterlessConfirmInterval | quote }}
+        - name: PROMOTE_SCAN_ATTEMPTS
+          value: {{ .Values.splitBrainDetection.promoteScanAttempts | quote }}
 {{- if .Values.auth }}
         - name: AUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.existingSecret }}
-              name: {{ .Values.existingSecret }}
+            {{- if tpl (.Values.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}
             {{- end }}
@@ -513,21 +572,19 @@ spec:
         - name: SENTINELAUTH
           valueFrom:
             secretKeyRef:
-            {{- if .Values.sentinel.existingSecret }}
-              name: {{ .Values.sentinel.existingSecret }}
+            {{- if tpl (.Values.sentinel.existingSecret | default "" ) . }}
+              name: {{ tpl (.Values.sentinel.existingSecret | default "" ) . }}
             {{- else }}
               name: {{ template "redis-ha.fullname" . }}-sentinel
             {{- end }}
               key: {{ .Values.sentinel.authKey }}
 {{- end }}
-        resources: 
-          {{- toYaml .Values.splitBrainDetection.resources | nindent 10 }}
         volumeMounts:
         - name: config
           mountPath: /readonly-config
           readOnly: true
         - mountPath: /data
-          name: data
+          name: {{ include "redis-ha.dataVolumeName" . }}
         {{- if .Values.redis.tlsPort }}
         - mountPath: /tls-certs
           name: tls-certs
@@ -553,8 +610,8 @@ spec:
           - name: REDIS_PASSWORD
             valueFrom:
               secretKeyRef:
-              {{- if .Values.existingSecret }}
-                name: {{ .Values.existingSecret }}
+              {{- if tpl (.Values.existingSecret | default "" ) . }}
+                name: {{ tpl (.Values.existingSecret | default "" ) . }}
               {{- else }}
                 name: {{ template "redis-ha.fullname" . }}
               {{- end }}
@@ -617,8 +674,8 @@ spec:
       {{- if .Values.redis.tlsPort }}
       - name: tls-certs
         secret:
-          {{- if .Values.tls.secretName }}
-          secretName: {{ .Values.tls.secretName }}
+          {{- if tpl (.Values.tls.secretName | default "" ) . }}
+          secretName: {{ tpl (.Values.tls.secretName | default "" ) . }}
           {{- else }}
           secretName: {{ template "redis-ha.fullname" . }}-tls-secret
           {{- end }}
@@ -635,7 +692,7 @@ spec:
   - apiVersion: v1
     kind: PersistentVolumeClaim
     metadata:
-      name: data
+      name: {{ include "redis-ha.dataVolumeName" . }}
       annotations:
       {{- range $key, $value := .Values.persistentVolume.annotations }}
         {{ $key }}: {{ $value }}
@@ -658,11 +715,11 @@ spec:
     {{- end }}
 {{- end }}
 {{- else if .Values.hostPath.path }}
-      - name: data
+      - name: {{ include "redis-ha.dataVolumeName" . }}
         hostPath:
           path: {{ tpl .Values.hostPath.path .}}
 {{- else }}
-      - name: data
+      - name: {{ include "redis-ha.dataVolumeName" . }}
         emptyDir:
 {{ toYaml .Values.emptyDir | indent 10 }}
 {{- end }}

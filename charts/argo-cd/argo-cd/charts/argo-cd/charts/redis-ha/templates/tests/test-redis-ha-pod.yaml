@@ -7,6 +7,9 @@ metadata:
   labels:
 {{ include "labels.standard" . | indent 4 }}
   annotations:
+  {{- if .Values.podAnnotations }}
+{{ toYaml .Values.podAnnotations | indent 4 }}
+  {{- end }}
     "helm.sh/hook": test-success
 spec:
   nodeSelector:
@@ -14,7 +17,7 @@ spec:
   tolerations:
 {{ toYaml .Values.tolerations | indent 4 }}
   containers:
-  - name: "{{ .Release.Name }}-service-test"
+  - name: service-test
     image: {{ include "global.images.image" (dict "imageRoot" .Values.image "global" .Values.global ) }}
     command:
       - sh
